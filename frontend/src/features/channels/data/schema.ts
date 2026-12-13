@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import { pageInfoSchema } from '@/gql/pagination';
+import { vertexServiceAccountCredentialSchema, vertexServiceAccountShapeSchema } from './vertex-service-account';
 
 export const apiFormatSchema = z.enum([
   'openai/chat_completions',
   'openai/responses',
   'openai/responses-ws',
+  'openai/realtime',
+  'openai/realtime-ws',
   'openai/image_generation',
   'openai/image_edit',
   'openai/image_variation',
@@ -26,6 +29,7 @@ export const apiFormatSchema = z.enum([
   'jina/embeddings',
   'typesafe/systemone',
   'ollama/chat',
+  'qwen/realtime-ws',
 ]);
 
 export type ApiFormat = z.infer<typeof apiFormatSchema>;
@@ -56,6 +60,7 @@ export const configurableChannelEndpointApiFormatSchema = z.enum(configurableCha
 
 // Channel Endpoint
 export const channelEndpointSchema = z.object({
+  handshakeTimeoutMs: z.number().int().min(1000).max(60000).optional().nullable(),
   apiFormat: z.string().min(1),
   path: z.string().optional(),
   baseURL: z.url('Invalid URL').optional().or(z.literal('')),
@@ -81,6 +86,8 @@ export const channelTypeSchema = z.enum([
   'qiniu_anthropic',
   'fenno',
   'cline',
+  'mistral_vibe',
+  'mistral_studio',
   'codex',
   'anthropic',
   'anthropic_aws',
@@ -278,6 +285,8 @@ export const transformOptionsSchema = z.object({
   forceArrayStop: z.boolean().optional(),
   replaceDeveloperRoleWithSystem: z.boolean().optional(),
   reasoningEffortMapping: z.array(reasoningEffortMappingSchema).nullish(),
+  maxImages: z.number().int().positive().nullish(),
+  imagePruneBatchSize: z.number().int().positive().nullish(),
 });
 export type TransformOptions = z.infer<typeof transformOptionsSchema>;
 
@@ -371,7 +380,18 @@ export const channelResponseTimeoutSchema = z.object({
 export type ChannelResponseTimeout = z.infer<typeof channelResponseTimeoutSchema>;
 
 // Channel Settings
+export const channelRealtimeSchema = z.union([z.object({
+  enabled: z.boolean(),
+  protocol: z.enum(['openai/realtime-ws', 'qwen/realtime-ws']),
+  baseURL: z.string(),
+  path: z.string(),
+  handshakeTimeoutMs: z.number().int().min(1000).max(60000).optional().nullable(),
+  clientEventsPerSecond: z.number().int().min(256).max(4096).optional().nullable(),
+}), z.object({ enabled: z.literal(false), protocol: z.literal(''), baseURL: z.literal(''), path: z.literal(''), handshakeTimeoutMs: z.null().optional(), clientEventsPerSecond: z.number().int().min(256).max(4096).optional().nullable() })]);
+export type ChannelRealtime = z.infer<typeof channelRealtimeSchema>;
+
 export const channelSettingsSchema = z.object({
+  realtime: channelRealtimeSchema.optional().nullable(),
   extraModelPrefix: z.string().optional(),
   modelMappings: z.array(modelMappingSchema).optional().nullable(),
   autoTrimedModelPrefixes: z.array(z.string()).optional().nullable(),
@@ -384,6 +404,7 @@ export const channelSettingsSchema = z.object({
   proxy: proxyConfigSchema.optional().nullable(),
   transformOptions: transformOptionsSchema.optional(),
   passThroughUserAgent: z.boolean().optional().nullable(),
+  preferResponsesWebSocket: z.boolean().optional().nullable(),
   passThroughBody: z.boolean().optional().nullable(),
   rateLimit: channelRateLimitSchema.optional().nullable(),
   retryableStatusCodes: z.array(z.number().int().min(400).max(599)).optional().nullable(),
@@ -422,6 +443,7 @@ export type ChannelModelEntry = z.infer<typeof channelModelEntrySchema>;
 
 // Channel Credentials
 export const channelCredentialsSchema = z.object({
+  isOAuth: z.boolean().optional(),
   apiKey: z.string().optional().nullable(),
   apiKeys: z.array(z.string()).optional().nullable(),
   // Read-side shape only: persisted credentials are echoed for the form and may
@@ -433,6 +455,20 @@ export const channelCredentialsSchema = z.object({
         projectID: z.string(),
         apiKey: z.string(),
         region: z.string(),
+      })
+    )
+    .optional()
+    .nullable(),
+  // Service account credentials share the channel with the API key rows. credentialRef
+  // is issued by the backend and is read-only: it identifies a row for disable/test
+  // without exposing the JSON body.
+  vertexServiceAccounts: z
+    .array(
+      z.object({
+        projectID: z.string(),
+        region: z.string(),
+        jsonData: z.string(),
+        credentialRef: z.string().optional().nullable(),
       })
     )
     .optional()
@@ -553,7 +589,21 @@ export type TestChannelAPIKeysPayload = z.infer<typeof testChannelAPIKeysPayload
 export const pricingModeSchema = z.enum(['flat_fee', 'usage_per_unit', 'usage_tiered', 'usage_volume']);
 export type PricingMode = z.infer<typeof pricingModeSchema>;
 
-export const priceItemCodeSchema = z.enum(['prompt_tokens', 'completion_tokens', 'prompt_cached_tokens', 'prompt_write_cached_tokens']);
+export const priceItemCodeSchema = z.enum([
+  'prompt_tokens',
+  'completion_tokens',
+  'prompt_cached_tokens',
+  'prompt_write_cached_tokens',
+  'realtime_input_text_tokens',
+  'realtime_input_audio_tokens',
+  'realtime_output_text_tokens',
+  'realtime_output_audio_tokens',
+  'realtime_input_image_tokens',
+  'realtime_cached_input_text_tokens',
+  'realtime_cached_input_audio_tokens',
+  'realtime_translation_audio_samples',
+  'realtime_cached_input_image_tokens',
+]);
 export type PriceItemCode = z.infer<typeof priceItemCodeSchema>;
 
 export const priceTierSchema = z.object({
@@ -718,11 +768,11 @@ function validateOAuthCredentials(type: string, apiKey: string | undefined, ctx:
     return;
   }
 
-  // GitHub Copilot only requires access_token, others may require refresh_token
+  // Copilot and Claude Code can also use access-only credentials.
   const parsed = z
     .object({
       access_token: z.string().min(1),
-      refresh_token: isCopilot ? z.string().optional() : z.string().min(1),
+      refresh_token: isCopilot || type === 'claudecode' ? z.string().optional() : z.string().min(1),
     })
     .safeParse(json);
 
@@ -759,34 +809,53 @@ const vertexAPIKeyShapeSchema = z.object({
   region: z.string().default('global'),
 });
 
-// Vertex rows only mean something on a gemini_vertex channel. Validating them behind
-// the type check keeps a leftover row from blocking an ordinary channel, whose submit
-// clears vertexApiKeys for the non-Vertex type.
-function validateVertexAPIKeys(
+// Vertex credentials only mean something on a gemini_vertex channel. Validating them
+// behind the type check keeps a leftover row from blocking an ordinary channel, whose
+// submit clears both Vertex lists for the non-Vertex type.
+function validateVertexCredentials(
   channelType: string | undefined,
-  credentials: { vertexApiKeys?: { projectID: string; apiKey: string; region?: string }[] | null } | undefined,
+  credentials:
+    | {
+        vertexApiKeys?: { projectID: string; apiKey: string; region?: string }[] | null;
+        vertexServiceAccounts?: { projectID: string; region?: string; jsonData: string }[] | null;
+      }
+    | undefined,
   ctx: z.RefinementCtx
 ) {
   if (channelType !== 'gemini_vertex') {
     return;
   }
 
-  const rowSchema = vertexAPIKeyCredentialSchema('global');
-  const rows = credentials?.vertexApiKeys;
+  const keyRows = credentials?.vertexApiKeys ?? [];
+  const accountRows = credentials?.vertexServiceAccounts ?? [];
 
-  // An empty list is itself an error: create always materialises the field, and an
-  // update that sends one is clearing the last binding.
-  if (rows && !rows.length) {
+  // The editor keeps one blank draft per credential type. A row with neither a secret
+  // nor a project is a draft and is dropped on submit; anything else must be complete.
+  const isKeyDraft = (row: { projectID: string; apiKey: string }) =>
+    row.apiKey.trim().length === 0 && row.projectID.trim().length === 0;
+  const isAccountDraft = (row: { projectID: string; jsonData: string }) =>
+    row.jsonData.trim().length === 0 && row.projectID.trim().length === 0;
+
+  const usableRows = keyRows.filter((row) => !isKeyDraft(row)).length + accountRows.filter((row) => !isAccountDraft(row)).length;
+
+  // Both lists are replaced wholesale on save, so leaving every row blank clears the
+  // channel's last credential.
+  if (usableRows === 0) {
     ctx.addIssue({
       code: 'custom' as const,
-      message: 'At least one Vertex API key is required',
+      message: 'At least one Vertex API key or service account JSON is required',
       path: ['credentials', 'vertexApiKeys'],
     });
     return;
   }
 
-  (rows ?? []).forEach((row, index) => {
-    const parsed = rowSchema.safeParse(row);
+  const keySchema = vertexAPIKeyCredentialSchema('global');
+  keyRows.forEach((row, index) => {
+    if (isKeyDraft(row)) {
+      return;
+    }
+
+    const parsed = keySchema.safeParse(row);
     if (parsed.success) {
       return;
     }
@@ -796,6 +865,26 @@ function validateVertexAPIKeys(
         code: 'custom' as const,
         message: issue.message,
         path: ['credentials', 'vertexApiKeys', index, ...issue.path],
+      });
+    });
+  });
+
+  const accountSchema = vertexServiceAccountCredentialSchema('global');
+  accountRows.forEach((row, index) => {
+    if (isAccountDraft(row)) {
+      return;
+    }
+
+    const parsed = accountSchema.safeParse(row);
+    if (parsed.success) {
+      return;
+    }
+
+    parsed.error.issues.forEach((issue) => {
+      ctx.addIssue({
+        code: 'custom' as const,
+        message: issue.message,
+        path: ['credentials', 'vertexServiceAccounts', index, ...issue.path],
       });
     });
   });
@@ -834,6 +923,8 @@ export const createChannelInputSchema = z
       apiKeys: z.array(z.string()).optional().default([]),
       // Vertex credentials are project-bound triples; an omitted region defaults to global.
       vertexApiKeys: z.array(vertexAPIKeyShapeSchema).optional().default([]),
+      // Service account rows: jsonData is validated per row on a gemini_vertex channel.
+      vertexServiceAccounts: z.array(vertexServiceAccountShapeSchema).optional().default([]),
       // Optional management key used only by the backend for quota checks
       managementApiKey: z.string().optional(),
       gcp: z
@@ -850,7 +941,7 @@ export const createChannelInputSchema = z
     const hasApiKeys = data.credentials.apiKeys && data.credentials.apiKeys.some((k) => k.trim().length > 0);
     const isOAuthType =
       (data.type === 'codex' && !hasApiKeys) ||
-      data.type === 'claudecode' ||
+      (data.type === 'claudecode' && !hasApiKeys) ||
       data.type === 'antigravity' ||
       data.type === 'github_copilot' ||
       data.type === 'xai_subscription';
@@ -906,7 +997,7 @@ export const createChannelInputSchema = z
 
     // Vertex rows carry project and region, so their own rules report a missing field
     // or an invalid project/region, and an empty list is rejected.
-    validateVertexAPIKeys(data.type, data.credentials, ctx);
+    validateVertexCredentials(data.type, data.credentials, ctx);
   });
 export type CreateChannelInput = z.infer<typeof createChannelInputSchema>;
 
@@ -935,6 +1026,8 @@ export const updateChannelInputSchema = z
         apiKeys: z.array(z.string()).optional(),
         // Vertex credentials are project-bound triples; an omitted region defaults to global.
         vertexApiKeys: z.array(vertexAPIKeyShapeSchema).optional(),
+        // Service account rows: jsonData is validated per row on a gemini_vertex channel.
+        vertexServiceAccounts: z.array(vertexServiceAccountShapeSchema).optional(),
         // Optional management key used only by the backend for quota checks
         managementApiKey: z.string().optional(),
         gcp: z
@@ -957,7 +1050,7 @@ export const updateChannelInputSchema = z
     // (which indicates OAuth credentials are being set)
     const isOAuthType =
       (effectiveType === 'codex' && !hasApiKeys) ||
-      effectiveType === 'claudecode' ||
+      (effectiveType === 'claudecode' && !hasApiKeys) ||
       effectiveType === 'antigravity' ||
       effectiveType === 'github_copilot' ||
       effectiveType === 'xai_subscription';
@@ -974,9 +1067,9 @@ export const updateChannelInputSchema = z
 
     // If we have an OAuth key but no type, check if it looks like Copilot credentials
     const isCopilotKey = hasApiKey && data.credentials?.apiKey?.trim().startsWith('{');
-    const isThirdPartyCodex = effectiveType === 'codex' && hasApiKeys;
+    const usesThirdPartyKeys = (effectiveType === 'codex' || effectiveType === 'claudecode') && hasApiKeys;
 
-    if (!isThirdPartyCodex && (isOAuthType || derivedType === 'github_copilot' || isCopilotKey)) {
+    if (!usesThirdPartyKeys && (isOAuthType || derivedType === 'github_copilot' || isCopilotKey)) {
       if (isCopilotKey && !derivedType) {
         try {
           const parsed = JSON.parse(data.credentials.apiKey);
@@ -1026,7 +1119,7 @@ export const updateChannelInputSchema = z
     }
 
     // An update may clear the list, so an empty array is itself an error.
-    validateVertexAPIKeys(data.type, data.credentials, ctx);
+    validateVertexCredentials(data.type, data.credentials, ctx);
   });
 
 export type UpdateChannelInput = z.infer<typeof updateChannelInputSchema>;
@@ -1105,6 +1198,14 @@ export const channelSummarySchema = z.object({
   type: channelTypeSchema,
   status: channelStatusSchema,
   baseURL: z.string(),
+  settings: z.object({
+    quotaRoutingMode: channelSettingsSchema.shape.quotaRoutingMode,
+    realtime: z.object({
+      enabled: z.boolean(),
+      protocol: z.string(),
+      baseURL: z.string(),
+    }).optional().nullable(),
+  }).optional().nullable(),
   orderingWeight: z.number(),
   tags: z.array(z.string()).optional().default([]).nullable(),
   endpoints: z.array(channelEndpointSchema).optional().default([]).nullable(),

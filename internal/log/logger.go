@@ -2,6 +2,7 @@ package log
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -46,6 +47,7 @@ type Logger struct {
 	logger *zap.Logger
 	config Config
 	hooks  []Hook
+	file   io.Closer
 }
 
 type (
@@ -141,6 +143,7 @@ func New(config Config) *Logger {
 
 	// Select writer syncer based on output target
 	var ws zapcore.WriteSyncer
+	var file io.Closer
 
 	switch config.Output {
 	case "file":
@@ -162,6 +165,7 @@ func New(config Config) *Logger {
 			MaxBackups: config.File.MaxBackups,
 			LocalTime:  config.File.LocalTime,
 		}
+		file = lj
 		ws = zapcore.AddSync(lj)
 	case "stdio", "stdout", "console", "":
 		ws = zapcore.AddSync(os.Stdout)
@@ -189,7 +193,16 @@ func New(config Config) *Logger {
 		config: config,
 		logger: zapLogger,
 		hooks:  []Hook{HookFunc(contextFields)},
+		file:   file,
 	}
+}
+
+// Close releases the owned file sink once the logger and its field clones are idle.
+func (l *Logger) Close() error {
+	if l.file == nil {
+		return nil
+	}
+	return l.file.Close()
 }
 
 func (l *Logger) WithName(name string) *Logger {

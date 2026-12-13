@@ -135,6 +135,13 @@ func (t *InboundTransformer) TransformStreamChunk(
 	// Convert to OpenAI Response format
 	oaiResp := ResponseFromLLM(chatResp)
 
+	// Chat Completions clients reject chunks with no choices unless they carry
+	// usage. Outbound transformers such as Responses emit metadata-only chunks.
+	if isEmptyStreamChunk(oaiResp) {
+		//nolint:nilnil // Skip this event
+		return nil, nil
+	}
+
 	// For OpenAI, we keep the original response format as the event data
 	eventData, err := json.Marshal(oaiResp)
 	if err != nil {
@@ -148,6 +155,12 @@ func (t *InboundTransformer) TransformStreamChunk(
 	}, nil
 }
 
+// isEmptyStreamChunk reports whether a converted chunk has nothing a Chat
+// Completions client can consume: no choices, usage, error, or citations.
+func isEmptyStreamChunk(resp *Response) bool {
+	return len(resp.Choices) == 0 && resp.Usage == nil && resp.Error == nil && len(resp.Citations) == 0
+}
+
 // isReasoningSignatureEvent checks if the response contains ONLY ReasoningSignature.
 // This is a helper function to filter out reasoning signature events when transforming
 // to OpenAI format, since OpenAI format doesn't support ReasoningSignature in streaming.
@@ -159,23 +172,19 @@ func isReasoningSignatureEvent(resp *llm.Response) bool {
 		return false
 	}
 
-	delta := resp.Choices[0].Delta
-	if delta == nil {
+	choice := resp.Choices[0]
+	delta := choice.Delta
+	if delta == nil || delta.ReasoningSignature == nil || *delta.ReasoningSignature == "" {
 		return false
 	}
 
-	// Check if ReasoningSignature is set
-	if delta.ReasoningSignature == nil || *delta.ReasoningSignature == "" {
+	// Gemini and Copilot can carry signatures on the terminal chunk.
+	if finish := choice.FinishReason; finish != nil && *finish != "" {
 		return false
 	}
-
-	// Copilot puts reasoning_opaque on the terminal chunk together with
-	// finish_reason and usage. OpenAI output still omits the signature, but
-	// dropping the chunk would also drop those terminal fields.
-	if resp.Choices[0].FinishReason != nil && *resp.Choices[0].FinishReason != "" {
-		return false
-	}
-	if resp.Usage != nil {
+	// Keep usage that can be returned to the client. An all-zero placeholder
+	// adds nothing to a signature-only chunk.
+	if usage := UsageFromLLM(resp.Usage); usage != nil && *usage != (Usage{}) {
 		return false
 	}
 
