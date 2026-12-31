@@ -1,43 +1,55 @@
-# Packages AxonHub Desktop and uploads it to the same v* GitHub Release as
-# the server. The version is that tag, written into internal/build/VERSION
-# before the build: the desktop app reads it (mygo.config.ts) and the server
-# embedded in the app reads the same file.
-#
-# Release runs this after GoReleaser has opened the draft, and passes the
-# frontend artifact so these jobs do not build it again. workflow_dispatch
-# rebuilds one tag on its own; mygo opens the draft when the release is missing.
-# Without frontend-artifact, each job builds the frontend itself.
-# A called workflow keeps the caller's event name, so reuse is decided
-# only by whether that input is set. A manual run does not have it.
-
+# A desktop failure must not change the result of the server release.
 name: Desktop release
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: Release tag. Empty uses the caller's ref name.
-        required: false
-        type: string
-        default: ""
-      frontend-artifact:
-        description: Actions artifact holding internal/server/static/dist. Empty builds the frontend in each job.
-        required: false
-        type: string
-        default: ""
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, such as v1.2.3
+        description: Existing draft release tag, such as v1.2.3
         required: true
         type: string
 
+concurrency:
+  group: desktop-release-${{ inputs.tag || github.event.workflow_run.display_title }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
   actions: read
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.workflow_run.display_title }}
+
 jobs:
+  source:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.path == '.github/workflows/release.yml')
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - name: Verify tag and pin the release commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" -q .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$sha" == "$SOURCE_SHA" ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: source
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -51,27 +63,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag != '' && inputs.tag || github.ref }}
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
 
       - name: Download the shared frontend build
-        if: inputs.frontend-artifact
+        if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@v8
         with:
-          name: ${{ inputs.frontend-artifact }}
+          name: frontend-dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
           path: internal/server/static/dist
 
       - name: Check the shared frontend build
-        if: inputs.frontend-artifact
+        if: github.event_name == 'workflow_run'
         run: test -f internal/server/static/dist/index.html
 
       - name: Install pnpm
-        if: ${{ !inputs.frontend-artifact }}
+        if: github.event_name == 'workflow_dispatch'
         uses: pnpm/action-setup@v6
         with:
           package_json_file: frontend/package.json
 
       - name: Set up Node.js
-        if: ${{ !inputs.frontend-artifact }}
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -79,7 +94,7 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Install frontend dependencies
-        if: ${{ !inputs.frontend-artifact }}
+        if: github.event_name == 'workflow_dispatch'
         run: pnpm install --frozen-lockfile
         working-directory: frontend
 
@@ -95,51 +110,73 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nsis
 
       - name: Write the shared release version
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          case "$RELEASE_TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *)
-              echo "Desktop version must be the server's v* tag, got: $RELEASE_TAG" >&2
-              exit 1
-              ;;
-          esac
-          printf '%s\n' "$RELEASE_TAG" > internal/build/VERSION
-          echo "Desktop and embedded server version: $RELEASE_TAG"
+        run: printf '%s\n' "$RELEASE_TAG" > internal/build/VERSION
 
-      - name: Build and upload
+      - name: Build installers and signed updates
         env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-          SKIP_FRONTEND_BUILD: ${{ inputs.frontend-artifact && '1' || '' }}
-        run: make build-desktop MYGO_FLAGS="-platform ${{ matrix.platform }} -upload"
+          SKIP_FRONTEND_BUILD: ${{ github.event_name == 'workflow_run' && '1' || '' }}
+        run: make build-desktop MYGO_FLAGS="-platform ${{ matrix.platform }}"
 
-  # After every platform has uploaded, replace the release notes' download
-  # section with links to the installers. Updater archives stay in Assets.
-  notes:
-    name: Download table
-    needs: build
+      - name: Stage platform packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.name }}
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            build/SHA256SUMS
+            build/*/axonhub-desktop*.tar.gz
+            build/*/axonhub-desktop*.delta
+            build/*/axonhub-desktop*.dmg
+            build/*/axonhub-desktop-setup-*.exe
+            build/*/axonhub-desktop*.deb
+            build/*/axonhub-desktop*.rpm
+            build/*/install.sh
+            build/*/install.ps1
+            build/*/update-*.json
+
+  # Only this job can write the shared SHA256SUMS and installer scripts.
+  publish:
+    needs: [source, build]
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.source.outputs.sha }}
           persist-credentials: false
 
-      - name: Upload desktop screenshots
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          path: packages
+
+      - name: Verify packages and assemble one checksum list
+        run: |
+          python3 -B scripts/test_desktop_assets.py
+          python3 scripts/desktop_assets.py "$GITHUB_REPOSITORY" "$RELEASE_TAG" packages desktop-dist
+
+      - name: Upload to the same draft, update manifests last
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" -q .sha)" == "$SOURCE_SHA" ]]
+          [[ "$(gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" == true ]]
+          gh release upload "$RELEASE_TAG" desktop-dist/files/* -R "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" desktop-dist/updates/* -R "$GITHUB_REPOSITORY" --clobber
           shot=docs/screenshots/axonhub-desktop.png
           if [ -f "$shot" ]; then
-            gh release upload "$RELEASE_TAG" "$shot" --repo "${{ github.repository }}" --clobber
+            gh release upload "$RELEASE_TAG" "$shot" -R "$GITHUB_REPOSITORY" --clobber
           fi
 
       - name: Write the download table
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: python3 scripts/release-download-notes.py --tag "$RELEASE_TAG" --repo "${{ github.repository }}"
+        run: python3 scripts/release-download-notes.py --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
